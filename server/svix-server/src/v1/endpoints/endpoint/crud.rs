@@ -79,10 +79,10 @@ async fn create_endp_from_data(
 ) -> Result<(endpoint::Model, endpointmetadata::Model)> {
     // Validate CEL expression if provided
     if let Some(ref filter) = data.filter {
-        if let Err(_e) = validate_cel_expression(filter) {
+        if let Err(e) = validate_cel_expression(filter) {
             return Err(HttpError::unprocessable_entity(vec![ValidationErrorItem {
                 loc: vec!["filter".to_string()],
-                msg: format!("Invalid CEL expression"),
+                msg: format!("Invalid CEL expression: {}", e),
                 ty: "value_error".to_string(),
             }]).into());
         }
@@ -204,10 +204,10 @@ pub(super) async fn update_endpoint(
     
     // Validate CEL expression if provided
     if let Some(ref filter) = data.filter {
-        if let Err(_e) = validate_cel_expression(filter) {
+        if let Err(e) = validate_cel_expression(filter) {
             return Err(HttpError::unprocessable_entity(vec![ValidationErrorItem {
                 loc: vec!["filter".to_string()],
-                msg: format!("Invalid CEL expression"),
+                msg: format!("Invalid CEL expression: {}", e),
                 ty: "value_error".to_string(),
             }]).into());
         }
@@ -255,10 +255,10 @@ pub(super) async fn patch_endpoint(
     
     // Validate CEL expression if provided
     if let UnrequiredNullableField::Some(ref filter) = data.filter {
-        if let Err(_e) = validate_cel_expression(filter) {
+        if let Err(e) = validate_cel_expression(filter) {
             return Err(HttpError::unprocessable_entity(vec![ValidationErrorItem {
                 loc: vec!["filter".to_string()],
-                msg: format!("Invalid CEL expression"),
+                msg: format!("Invalid CEL expression: {}", e),
                 ty: "value_error".to_string(),
             }]).into());
         }

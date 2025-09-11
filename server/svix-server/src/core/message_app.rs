@@ -5,8 +5,16 @@ use sea_orm::{DatabaseConnection, DatabaseTransaction, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
+use once_cell::sync::Lazy;
 
 use super::types::EventTypeName;
+
+/// Maximum length for CEL expressions to prevent abuse
+const MAX_CEL_EXPRESSION_LENGTH: usize = 2048;
+
+/// Maximum complexity for CEL expressions (approximate token count)
+const MAX_CEL_COMPLEXITY: usize = 50;
+
 use crate::{
     core::{
         cache::{kv_def, Cache, CacheBehavior, CacheKey, CacheValue},
@@ -20,6 +28,76 @@ use crate::{
     error::{Error, Result},
 };
 
+/// Cached CEL environment for validation to avoid recreating it for each validation
+static CEL_ENV: Lazy<cel_cxx::Env<'_>> = Lazy::new(|| {
+    cel_cxx::Env::builder()
+        .declare_variable::<BTreeMap<String, f64>>("num")
+        .and_then(|b| b.declare_variable::<BTreeMap<String, String>>("str"))
+        .and_then(|b| b.declare_variable::<BTreeMap<String, bool>>("bools"))
+        .and_then(|b| b.build())
+        .expect("Failed to create CEL environment")
+});
+
+/// Calculate the approximate complexity of a CEL expression
+/// This is a simple heuristic based on counting operators, function calls, and field accesses
+fn calculate_cel_complexity(expr: &str) -> usize {
+    let mut complexity = 0;
+    let chars: Vec<char> = expr.chars().collect();
+    let mut i = 0;
+    
+    while i < chars.len() {
+        match chars[i] {
+            // Logical operators
+            '&' if i + 1 < chars.len() && chars[i + 1] == '&' => {
+                complexity += 2;
+                i += 2; // Skip both characters
+                continue;
+            }
+            '|' if i + 1 < chars.len() && chars[i + 1] == '|' => {
+                complexity += 2;
+                i += 2; // Skip both characters
+                continue;
+            }
+            // Comparison operators
+            '=' if i + 1 < chars.len() && chars[i + 1] == '=' => {
+                complexity += 2;
+                i += 2; // Skip both characters
+                continue;
+            }
+            '!' if i + 1 < chars.len() && chars[i + 1] == '=' => {
+                complexity += 2;
+                i += 2; // Skip both characters
+                continue;
+            }
+            '<' | '>' => complexity += 1,
+            // Arithmetic operators
+            '+' | '-' | '*' | '/' | '%' => complexity += 1,
+            // Field access and function calls
+            '.' => complexity += 1,
+            '(' => complexity += 1,
+            '[' => complexity += 1,
+            // String literals (approximate)
+            '\'' | '"' => {
+                complexity += 1;
+                // Skip to end of string
+                let quote_char = chars[i];
+                i += 1;
+                while i < chars.len() && chars[i] != quote_char {
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        i += 1; // Skip escaped character
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    
+    complexity
+}
+
 /// Validates a CEL expression by attempting to compile it
 /// Returns Ok(()) if the expression is valid, Err(String) with error message if invalid
 pub fn validate_cel_expression(expr: &str) -> Result<(), String> {
@@ -27,21 +105,29 @@ pub fn validate_cel_expression(expr: &str) -> Result<(), String> {
         return Ok(());
     }
 
-    // Create a minimal environment for validation
-    let env = match cel_cxx::Env::builder()
-        .declare_variable::<BTreeMap<String, f64>>("num")
-        .and_then(|b| b.declare_variable::<BTreeMap<String, String>>("str"))
-        .and_then(|b| b.declare_variable::<BTreeMap<String, bool>>("bools"))
-        .and_then(|b| b.build())
-    {
-        Ok(env) => env,
-        Err(e) => return Err(format!("Failed to create CEL environment: {}", e)),
-    };
+    // Check expression length limit
+    if expr.len() > MAX_CEL_EXPRESSION_LENGTH {
+        return Err(format!(
+            "CEL expression too long: {} characters (max: {})",
+            expr.len(),
+            MAX_CEL_EXPRESSION_LENGTH
+        ));
+    }
 
-    // Try to compile the expression
-    match env.compile(expr) {
+    // Check expression complexity limit
+    let complexity = calculate_cel_complexity(expr);
+    if complexity > MAX_CEL_COMPLEXITY {
+        return Err(format!(
+            "CEL expression too complex: {} complexity score (max: {})",
+            complexity,
+            MAX_CEL_COMPLEXITY
+        ));
+    }
+
+    // Use cached environment for validation
+    match CEL_ENV.compile(expr) {
         Ok(_) => Ok(()),
-        Err(e) => Err(format!("CEL compilation error: {}", e)),
+        Err(_e) => Err(format!("CEL compilation error")),
     }
 }
 
@@ -1082,5 +1168,62 @@ mod tests {
         assert!(result.is_err());
         let error = result.unwrap_err();
         assert!(error.contains("CEL compilation error"));
+    }
+
+    #[test]
+    fn test_validate_cel_expression_length_limit() {
+        use super::validate_cel_expression;
+        
+        // Test valid length
+        let short_expr = "num.age >= 18.0";
+        assert!(validate_cel_expression(short_expr).is_ok());
+        
+        // Test length limit
+        let long_expr = "num.".repeat(300) + "age >= 18.0";
+        let result = validate_cel_expression(&long_expr);
+        assert!(result.is_err());
+        let error = result.unwrap_err();
+        assert!(error.contains("CEL expression too long"));
+        assert!(error.contains("max: 1000"));
+    }
+
+    #[test]
+    fn test_validate_cel_expression_complexity_limit() {
+        use super::validate_cel_expression;
+        
+        // Test valid complexity
+        let simple_expr = "num.age >= 18.0 && str.status == 'active'";
+        assert!(validate_cel_expression(simple_expr).is_ok());
+        
+        // Test complexity limit with many operators (but keep under length limit)
+        let complex_expr = (0..25)
+            .map(|i| format!("num.f{}>=1.0&&str.f{}=='v{}'", i, i, i))
+            .collect::<Vec<_>>()
+            .join("&&");
+        
+        let result = validate_cel_expression(&complex_expr);
+        assert!(result.is_err());
+        let error = result.unwrap_err();
+        assert!(error.contains("CEL expression too complex"));
+        assert!(error.contains("max: 50"));
+    }
+
+    #[test]
+    fn test_calculate_cel_complexity() {
+        use super::calculate_cel_complexity;
+        
+        // Test simple expressions
+        assert_eq!(calculate_cel_complexity("num.age >= 18.0"), 3); // >=, ., and number
+        assert_eq!(calculate_cel_complexity("str.name == 'test'"), 5); // ==, ., and string
+        assert_eq!(calculate_cel_complexity("num.age >= 18.0 && str.status == 'active'"), 10); // >=, ., &&, ==, ., string
+        
+        // Test complex expressions
+        let complex = "num.a.b.c >= 1.0 && str.x.y.z == 'test' && bools.p.q == true";
+        let complexity = calculate_cel_complexity(complex);
+        assert!(complexity > 10); // Should have high complexity
+        
+        // Test empty expression
+        assert_eq!(calculate_cel_complexity(""), 0);
+        assert_eq!(calculate_cel_complexity("   "), 0);
     }
 }
