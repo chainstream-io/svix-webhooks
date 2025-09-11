@@ -5,7 +5,9 @@ use sea_orm::{DatabaseConnection, DatabaseTransaction, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
+use std::time::Instant;
 use once_cell::sync::Lazy;
+use tracing::{debug, warn};
 
 use super::types::EventTypeName;
 
@@ -14,6 +16,73 @@ const MAX_CEL_EXPRESSION_LENGTH: usize = 2048;
 
 /// Maximum complexity for CEL expressions (approximate token count)
 const MAX_CEL_COMPLEXITY: usize = 50;
+
+/// Warning threshold for CEL expression execution time (milliseconds)
+const CEL_EXECUTION_WARNING_THRESHOLD_MS: u128 = 10;
+
+/// Error threshold for CEL expression execution time (milliseconds)
+const CEL_EXECUTION_ERROR_THRESHOLD_MS: u128 = 100;
+
+
+/// CEL expression execution performance metrics
+/// Only available when debug mode is enabled
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone)]
+pub struct CelExecutionMetrics {
+    pub expression: String,
+    pub execution_time_ms: u128,
+    pub complexity: usize,
+    pub success: bool,
+    pub error_message: Option<String>,
+}
+
+#[cfg(debug_assertions)]
+impl CelExecutionMetrics {
+    pub fn new(expression: String, execution_time_ms: u128, complexity: usize, success: bool, error_message: Option<String>) -> Self {
+        Self {
+            expression,
+            execution_time_ms,
+            complexity,
+            success,
+            error_message,
+        }
+    }
+    
+    /// Log performance metrics with appropriate level based on execution time
+    pub fn log_performance(&self) {
+        if self.execution_time_ms >= CEL_EXECUTION_ERROR_THRESHOLD_MS {
+            warn!(
+                "CEL expression execution exceeded error threshold: {}ms (threshold: {}ms) - expression: '{}', complexity: {}, success: {}",
+                self.execution_time_ms,
+                CEL_EXECUTION_ERROR_THRESHOLD_MS,
+                self.expression,
+                self.complexity,
+                self.success
+            );
+        } else if self.execution_time_ms >= CEL_EXECUTION_WARNING_THRESHOLD_MS {
+            warn!(
+                "CEL expression execution exceeded warning threshold: {}ms (threshold: {}ms) - expression: '{}', complexity: {}, success: {}",
+                self.execution_time_ms,
+                CEL_EXECUTION_WARNING_THRESHOLD_MS,
+                self.expression,
+                self.complexity,
+                self.success
+            );
+        } else {
+            debug!(
+                "CEL expression executed: {}ms - expression: '{}', complexity: {}, success: {}",
+                self.execution_time_ms,
+                self.expression,
+                self.complexity,
+                self.success
+            );
+        }
+        
+        if let Some(ref error) = self.error_message {
+            warn!("CEL expression execution failed: {}", error);
+        }
+    }
+}
 
 use crate::{
     core::{
@@ -264,6 +333,16 @@ impl CreateMessageApp {
 
                 match (&endpoint.filter, payload) {
                     (Some(expr), Some(payload_json)) => {
+                        // Start performance monitoring (only in debug mode)
+                        #[cfg(debug_assertions)]
+                        let start_time = Instant::now();
+                        #[cfg(debug_assertions)]
+                        let complexity = calculate_cel_complexity(expr);
+                        #[cfg(debug_assertions)]
+                        let mut success = false;
+                        #[cfg(debug_assertions)]
+                        let mut error_message = None;
+                        
                         fn flatten(
                             v: &JsonValue,
                             prefix: &str,
@@ -321,38 +400,87 @@ impl CreateMessageApp {
                             bool_map
                         );
 
-
-                        let env = match cel_cxx::Env::builder()
-                            .declare_variable::<BTreeMap<String, f64>>("num")
-                            .and_then(|b| b.declare_variable::<BTreeMap<String, String>>("str"))
-                            .and_then(|b| b.declare_variable::<BTreeMap<String, bool>>("bools"))
-                            .and_then(|b| b.build())
-                        {
-                            Ok(env) => env,
-                            Err(_e) => return false,
-                        };
-                        let program = match env.compile(expr) {
-                            Ok(p) => p,
-                            Err(e) => {
-                                tracing::debug!(
-                                    "program compile error: {:?}",
-                                    e
-                                );
-                                return false;
+                        let result = (|| -> bool {
+                            let env = match cel_cxx::Env::builder()
+                                .declare_variable::<BTreeMap<String, f64>>("num")
+                                .and_then(|b| b.declare_variable::<BTreeMap<String, String>>("str"))
+                                .and_then(|b| b.declare_variable::<BTreeMap<String, bool>>("bools"))
+                                .and_then(|b| b.build())
+                            {
+                                Ok(env) => env,
+                                Err(e) => {
+                                    #[cfg(debug_assertions)]
+                                    {
+                                        error_message = Some(format!("Failed to create CEL environment: {}", e));
+                                    }
+                                    return false;
+                                }
+                            };
+                            
+                            let program = match env.compile(expr) {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    #[cfg(debug_assertions)]
+                                    {
+                                        error_message = Some(format!("Failed to compile CEL expression: {}", e));
+                                    }
+                                    tracing::debug!("program compile error: {:?}", e);
+                                    return false;
+                                }
+                            };
+                            
+                            let activation = match cel_cxx::Activation::new()
+                                .bind_variable("num", num_map)
+                                .and_then(|a| a.bind_variable("str", str_map))
+                                .and_then(|a| a.bind_variable("bools", bool_map))
+                            {
+                                Ok(a) => a,
+                                Err(e) => {
+                                    #[cfg(debug_assertions)]
+                                    {
+                                        error_message = Some(format!("Failed to create CEL activation: {}", e));
+                                    }
+                                    return false;
+                                }
+                            };
+                            
+                            match program.evaluate(&activation) {
+                                Ok(val) => {
+                                    #[cfg(debug_assertions)]
+                                    {
+                                        success = true;
+                                    }
+                                    val.as_bool().copied().unwrap_or(false)
+                                }
+                                Err(e) => {
+                                    #[cfg(debug_assertions)]
+                                    {
+                                        error_message = Some(format!("Failed to evaluate CEL expression: {}", e));
+                                    }
+                                    false
+                                }
                             }
-                        };
-                        let activation = match cel_cxx::Activation::new()
-                            .bind_variable("num", num_map)
-                            .and_then(|a| a.bind_variable("str", str_map))
-                            .and_then(|a| a.bind_variable("bools", bool_map))
+                        })();
+                        
+                        // Record performance metrics (only in debug mode)
+                        #[cfg(debug_assertions)]
                         {
-                            Ok(a) => a,
-                            Err(_e) => return false,
-                        };
-                        match program.evaluate(&activation) {
-                            Ok(val) => val.as_bool().copied().unwrap_or(false),
-                            Err(_) => false,
+                            let execution_time = start_time.elapsed();
+                            let execution_time_ms = execution_time.as_millis();
+                            
+                            let metrics = CelExecutionMetrics::new(
+                                expr.clone(),
+                                execution_time_ms,
+                                complexity,
+                                success,
+                                error_message,
+                            );
+                            
+                            // Log performance metrics
+                            metrics.log_performance();
                         }
+                        
+                        result
                     }
                     _ => true,
                 }
@@ -1179,12 +1307,12 @@ mod tests {
         assert!(validate_cel_expression(short_expr).is_ok());
         
         // Test length limit
-        let long_expr = "num.".repeat(300) + "age >= 18.0";
+        let long_expr = "num.".repeat(600) + "age >= 18.0";
         let result = validate_cel_expression(&long_expr);
         assert!(result.is_err());
         let error = result.unwrap_err();
         assert!(error.contains("CEL expression too long"));
-        assert!(error.contains("max: 1000"));
+        assert!(error.contains("max: 2048"));
     }
 
     #[test]
@@ -1225,5 +1353,50 @@ mod tests {
         // Test empty expression
         assert_eq!(calculate_cel_complexity(""), 0);
         assert_eq!(calculate_cel_complexity("   "), 0);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn test_cel_execution_metrics() {
+        use super::{CelExecutionMetrics, CEL_EXECUTION_WARNING_THRESHOLD_MS, CEL_EXECUTION_ERROR_THRESHOLD_MS};
+        
+        // Test successful execution metrics
+        let metrics = CelExecutionMetrics::new(
+            "num.age >= 18.0".to_string(),
+            5, // 5ms execution time
+            3, // complexity
+            true, // success
+            None, // no error
+        );
+        
+        assert_eq!(metrics.expression, "num.age >= 18.0");
+        assert_eq!(metrics.execution_time_ms, 5);
+        assert_eq!(metrics.complexity, 3);
+        assert!(metrics.success);
+        assert!(metrics.error_message.is_none());
+        
+        // Test warning threshold metrics
+        let warning_metrics = CelExecutionMetrics::new(
+            "complex.expression".to_string(),
+            CEL_EXECUTION_WARNING_THRESHOLD_MS + 5, // Above warning threshold
+            20,
+            true,
+            None,
+        );
+        
+        assert!(warning_metrics.execution_time_ms >= CEL_EXECUTION_WARNING_THRESHOLD_MS);
+        
+        // Test error threshold metrics
+        let error_metrics = CelExecutionMetrics::new(
+            "very.complex.expression".to_string(),
+            CEL_EXECUTION_ERROR_THRESHOLD_MS + 10, // Above error threshold
+            50,
+            false,
+            Some("Compilation failed".to_string()),
+        );
+        
+        assert!(error_metrics.execution_time_ms >= CEL_EXECUTION_ERROR_THRESHOLD_MS);
+        assert!(!error_metrics.success);
+        assert!(error_metrics.error_message.is_some());
     }
 }
