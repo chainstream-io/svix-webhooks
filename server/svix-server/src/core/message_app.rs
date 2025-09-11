@@ -3,6 +3,8 @@ use std::{collections::HashSet, time::Duration};
 use chrono::{DateTime, FixedOffset, Utc};
 use sea_orm::{DatabaseConnection, DatabaseTransaction, TransactionTrait};
 use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
+use std::collections::BTreeMap;
 
 use super::types::EventTypeName;
 use crate::{
@@ -17,6 +19,31 @@ use crate::{
     db::models::{application, endpoint},
     error::{Error, Result},
 };
+
+/// Validates a CEL expression by attempting to compile it
+/// Returns Ok(()) if the expression is valid, Err(String) with error message if invalid
+pub fn validate_cel_expression(expr: &str) -> Result<(), String> {
+    if expr.trim().is_empty() {
+        return Ok(());
+    }
+
+    // Create a minimal environment for validation
+    let env = match cel_cxx::Env::builder()
+        .declare_variable::<BTreeMap<String, f64>>("num")
+        .and_then(|b| b.declare_variable::<BTreeMap<String, String>>("str"))
+        .and_then(|b| b.declare_variable::<BTreeMap<String, bool>>("bools"))
+        .and_then(|b| b.build())
+    {
+        Ok(env) => env,
+        Err(e) => return Err(format!("Failed to create CEL environment: {}", e)),
+    };
+
+    // Try to compile the expression
+    match env.compile(expr) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!("CEL compilation error: {}", e)),
+    }
+}
 
 /// The information cached during the creation of a message. Includes a [`Vec`] of all endpoints
 /// associated with the given application and organization ID.
@@ -112,6 +139,7 @@ impl CreateMessageApp {
         trigger_type: MessageAttemptTriggerType,
         event_type: &EventTypeName,
         channels: Option<&EventChannelSet>,
+        payload: Option<&JsonValue>,
     ) -> Vec<CreateMessageEndpoint> {
         self.endpoints
             .iter()
@@ -140,6 +168,109 @@ impl CreateMessageApp {
                                 .unwrap_or(true)
                         ))
             })
+            .filter(|endpoint| {
+
+                tracing::debug!(
+                    "endpoint.filter: {:?}, payload: {:?}",
+                    endpoint.filter,
+                    payload
+                );
+
+                match (&endpoint.filter, payload) {
+                    (Some(expr), Some(payload_json)) => {
+                        fn flatten(
+                            v: &JsonValue,
+                            prefix: &str,
+                            out_num: &mut BTreeMap<String, f64>,
+                            out_str: &mut BTreeMap<String, String>,
+                            out_bool: &mut BTreeMap<String, bool>,
+                        ) {
+                            match v {
+                                JsonValue::Null => {}
+                                JsonValue::Bool(b) => {
+                                    if !prefix.is_empty() { out_bool.insert(prefix.to_string(), *b); }
+                                }
+                                JsonValue::Number(n) => {
+                                    if !prefix.is_empty() {
+                                        if let Some(i) = n.as_i64() { out_num.insert(prefix.to_string(), i as f64); }
+                                        else if let Some(u) = n.as_u64() { out_num.insert(prefix.to_string(), u as f64); }
+                                        else if let Some(f) = n.as_f64() { out_num.insert(prefix.to_string(), f); }
+                                    }
+                                }
+                                JsonValue::String(s) => {
+                                    if !prefix.is_empty() { out_str.insert(prefix.to_string(), s.clone()); }
+                                }
+                                JsonValue::Array(arr) => {
+                                    for (idx, item) in arr.iter().enumerate() {
+                                        let key = if prefix.is_empty() {
+                                            idx.to_string()
+                                        } else {
+                                            format!("{prefix}.{idx}")
+                                        };
+                                        flatten(item, &key, out_num, out_str, out_bool);
+                                    }
+                                }
+                                JsonValue::Object(obj) => {
+                                    if prefix.is_empty() {
+                                        for (k, val) in obj.iter() { flatten(val, k, out_num, out_str, out_bool); }
+                                    } else {
+                                        for (k, val) in obj.iter() {
+                                            let key = format!("{prefix}.{k}");
+                                            flatten(val, &key, out_num, out_str, out_bool);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let mut num_map: BTreeMap<String, f64> = BTreeMap::new();
+                        let mut str_map: BTreeMap<String, String> = BTreeMap::new();
+                        let mut bool_map: BTreeMap<String, bool> = BTreeMap::new();
+                        flatten(payload_json, "", &mut num_map, &mut str_map, &mut bool_map);
+
+                        tracing::debug!(
+                            "num_map: {:?}, str_map: {:?}, bool_map: {:?}",
+                            num_map,
+                            str_map,
+                            bool_map
+                        );
+
+
+                        let env = match cel_cxx::Env::builder()
+                            .declare_variable::<BTreeMap<String, f64>>("num")
+                            .and_then(|b| b.declare_variable::<BTreeMap<String, String>>("str"))
+                            .and_then(|b| b.declare_variable::<BTreeMap<String, bool>>("bools"))
+                            .and_then(|b| b.build())
+                        {
+                            Ok(env) => env,
+                            Err(_e) => return false,
+                        };
+                        let program = match env.compile(expr) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                tracing::debug!(
+                                    "program compile error: {:?}",
+                                    e
+                                );
+                                return false;
+                            }
+                        };
+                        let activation = match cel_cxx::Activation::new()
+                            .bind_variable("num", num_map)
+                            .and_then(|a| a.bind_variable("str", str_map))
+                            .and_then(|a| a.bind_variable("bools", bool_map))
+                        {
+                            Ok(a) => a,
+                            Err(_e) => return false,
+                        };
+                        match program.evaluate(&activation) {
+                            Ok(val) => val.as_bool().copied().unwrap_or(false),
+                            Err(_) => false,
+                        }
+                    }
+                    _ => true,
+                }
+            })
             .cloned()
             .collect()
     }
@@ -153,6 +284,7 @@ pub struct CreateMessageEndpoint {
     pub key: EndpointSecretInternal,
     pub event_types_ids: Option<EventTypeNameSet>,
     pub channels: Option<EventChannelSet>,
+    pub filter: Option<String>,
     pub rate_limit: Option<u16>,
     // Same type as the `DateTimeWithTimeZone from SeaORM used in the endpoint model
     pub first_failure_at: Option<DateTime<FixedOffset>>,
@@ -191,6 +323,7 @@ impl TryFrom<endpoint::Model> for CreateMessageEndpoint {
             old_signing_keys: m.old_keys,
             event_types_ids: m.event_types_ids,
             channels: m.channels,
+            filter: m.filter,
             rate_limit: m
                 .rate_limit
                 .map(|v| v.try_into())
@@ -218,7 +351,7 @@ mod tests {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use chrono::Utc;
 
-    use super::CreateMessageEndpoint;
+    use super::{CreateMessageApp, CreateMessageEndpoint};
     use crate::core::{
         cryptography::Encryption,
         types::{
@@ -257,6 +390,7 @@ mod tests {
             old_signing_keys,
             event_types_ids: None,
             channels: None,
+            filter: None,
             rate_limit: None,
             first_failure_at: None,
             headers: None,
@@ -267,5 +401,686 @@ mod tests {
         let keys = cme.valid_signing_keys();
 
         assert_eq!(keys.len(), 2);
+    }
+
+    #[test]
+    fn test_filtered_endpoints_with_cel_filter() {
+        use crate::core::types::{ApplicationId, EventTypeName, MessageAttemptTriggerType, OrganizationId};
+        use serde_json::json;
+
+        // Create test endpoints
+        let endpoint_with_filter = CreateMessageEndpoint {
+            id: EndpointId::from("filtered_endpoint".to_string()),
+            url: "https://example.com/filtered".to_string(),
+            key: EndpointSecretInternal::from_endpoint_secret(
+                EndpointSecret::Symmetric(STANDARD.decode("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").unwrap()),
+                &Encryption::new_noop(),
+            ).unwrap(),
+            old_signing_keys: None,
+            event_types_ids: None,
+            channels: None,
+            filter: Some("num.age >= 18.0".to_string()),
+            rate_limit: None,
+            first_failure_at: None,
+            headers: None,
+            disabled: false,
+            deleted: false,
+        };
+
+        let endpoint_without_filter = CreateMessageEndpoint {
+            id: EndpointId::from("unfiltered_endpoint".to_string()),
+            url: "https://example.com/unfiltered".to_string(),
+            key: EndpointSecretInternal::from_endpoint_secret(
+                EndpointSecret::Symmetric(STANDARD.decode("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").unwrap()),
+                &Encryption::new_noop(),
+            ).unwrap(),
+            old_signing_keys: None,
+            event_types_ids: None,
+            channels: None,
+            filter: None,
+            rate_limit: None,
+            first_failure_at: None,
+            headers: None,
+            disabled: false,
+            deleted: false,
+        };
+
+        let create_message_app = CreateMessageApp {
+            id: ApplicationId::from("test_app".to_string()),
+            uid: None,
+            org_id: OrganizationId::from("test_org".to_string()),
+            rate_limit: None,
+            endpoints: vec![endpoint_with_filter, endpoint_without_filter],
+            deleted: false,
+        };
+
+        // Test with payload that should pass filter (age >= 18)
+        let adult_payload = json!({"name": "John", "age": 25});
+        let filtered_endpoints = create_message_app.filtered_endpoints(
+            MessageAttemptTriggerType::Scheduled,
+            &EventTypeName::from("user.created".to_string()),
+            None,
+            Some(&adult_payload),
+        );
+
+        // Expect both endpoints: one passes filter, one has no filter
+        assert_eq!(filtered_endpoints.len(), 2);
+
+        // Test with payload that should fail filter (age < 18)
+        let minor_payload = json!({"name": "Jane", "age": 16});
+        let filtered_endpoints = create_message_app.filtered_endpoints(
+            MessageAttemptTriggerType::Scheduled,
+            &EventTypeName::from("user.created".to_string()),
+            None,
+            Some(&minor_payload),
+        );
+        
+        // Expect only the unfiltered endpoint
+        assert_eq!(filtered_endpoints.len(), 1);
+
+        // Test with no payload
+        let filtered_endpoints = create_message_app.filtered_endpoints(
+            MessageAttemptTriggerType::Scheduled,
+            &EventTypeName::from("user.created".to_string()),
+            None,
+            None,
+        );
+        
+        // Both endpoints should be included (no payload means no filtering)
+        assert_eq!(filtered_endpoints.len(), 2);
+    }
+
+    #[test]
+    fn test_cel_filter_edge_cases() {
+        use crate::core::types::{ApplicationId, EventTypeName, MessageAttemptTriggerType, OrganizationId};
+        use serde_json::json;
+
+        // Test with complex nested JSON payload
+        let complex_payload = json!({
+            "user": {
+                "profile": {
+                    "age": 25,
+                    "name": "John",
+                    "active": true,
+                    "balance": 1000.50
+                },
+                "settings": {
+                    "notifications": false,
+                    "theme": "dark"
+                }
+            },
+            "metadata": {
+                "source": "mobile",
+                "version": "1.0.0"
+            }
+        });
+
+        let endpoints = vec![
+            // Test nested object access
+            CreateMessageEndpoint {
+                id: EndpointId::from("nested_filter".to_string()),
+                url: "https://example.com/nested".to_string(),
+                key: EndpointSecretInternal::from_endpoint_secret(
+                    EndpointSecret::Symmetric(STANDARD.decode("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").unwrap()),
+                    &Encryption::new_noop(),
+                ).unwrap(),
+                old_signing_keys: None,
+                event_types_ids: None,
+                channels: None,
+                filter: Some("num['user.profile.age'] >= 18.0".to_string()),
+                rate_limit: None,
+                first_failure_at: None,
+                headers: None,
+                disabled: false,
+                deleted: false,
+            },
+            // Test string operations
+            CreateMessageEndpoint {
+                id: EndpointId::from("string_filter".to_string()),
+                url: "https://example.com/string".to_string(),
+                key: EndpointSecretInternal::from_endpoint_secret(
+                    EndpointSecret::Symmetric(STANDARD.decode("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").unwrap()),
+                    &Encryption::new_noop(),
+                ).unwrap(),
+                old_signing_keys: None,
+                event_types_ids: None,
+                channels: None,
+                filter: Some("str['user.profile.name'].startsWith('J')".to_string()),
+                rate_limit: None,
+                first_failure_at: None,
+                headers: None,
+                disabled: false,
+                deleted: false,
+            },
+            // Test boolean operations
+            CreateMessageEndpoint {
+                id: EndpointId::from("bool_filter".to_string()),
+                url: "https://example.com/bool".to_string(),
+                key: EndpointSecretInternal::from_endpoint_secret(
+                    EndpointSecret::Symmetric(STANDARD.decode("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").unwrap()),
+                    &Encryption::new_noop(),
+                ).unwrap(),
+                old_signing_keys: None,
+                event_types_ids: None,
+                channels: None,
+                filter: Some("bools['user.profile.active'] == true".to_string()),
+                rate_limit: None,
+                first_failure_at: None,
+                headers: None,
+                disabled: false,
+                deleted: false,
+            },
+            // Test complex expression with multiple conditions
+            CreateMessageEndpoint {
+                id: EndpointId::from("complex_filter".to_string()),
+                url: "https://example.com/complex".to_string(),
+                key: EndpointSecretInternal::from_endpoint_secret(
+                    EndpointSecret::Symmetric(STANDARD.decode("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").unwrap()),
+                    &Encryption::new_noop(),
+                ).unwrap(),
+                old_signing_keys: None,
+                event_types_ids: None,
+                channels: None,
+                filter: Some("num['user.profile.age'] >= 18.0 && num['user.profile.balance'] >= 500.0 && bools['user.profile.active'] == true".to_string()),
+                rate_limit: None,
+                first_failure_at: None,
+                headers: None,
+                disabled: false,
+                deleted: false,
+            },
+        ];
+
+        let create_message_app = CreateMessageApp {
+            id: ApplicationId::from("test_app".to_string()),
+            uid: None,
+            org_id: OrganizationId::from("test_org".to_string()),
+            rate_limit: None,
+            endpoints,
+            deleted: false,
+        };
+
+        let filtered_endpoints = create_message_app.filtered_endpoints(
+            MessageAttemptTriggerType::Scheduled,
+            &EventTypeName::from("user.created".to_string()),
+            None,
+            Some(&complex_payload),
+        );
+
+        // All filters should pass for this complex payload
+        assert_eq!(filtered_endpoints.len(), 4);
+    }
+
+    #[test]
+    fn test_cel_filter_error_handling() {
+        use crate::core::types::{ApplicationId, EventTypeName, MessageAttemptTriggerType, OrganizationId};
+        use serde_json::json;
+
+        let endpoints = vec![
+            // Test invalid CEL expression
+            CreateMessageEndpoint {
+                id: EndpointId::from("invalid_filter".to_string()),
+                url: "https://example.com/invalid".to_string(),
+                key: EndpointSecretInternal::from_endpoint_secret(
+                    EndpointSecret::Symmetric(STANDARD.decode("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").unwrap()),
+                    &Encryption::new_noop(),
+                ).unwrap(),
+                old_signing_keys: None,
+                event_types_ids: None,
+                channels: None,
+                filter: Some("invalid syntax here".to_string()),
+                rate_limit: None,
+                first_failure_at: None,
+                headers: None,
+                disabled: false,
+                deleted: false,
+            },
+            // Test missing field access
+            CreateMessageEndpoint {
+                id: EndpointId::from("missing_field".to_string()),
+                url: "https://example.com/missing".to_string(),
+                key: EndpointSecretInternal::from_endpoint_secret(
+                    EndpointSecret::Symmetric(STANDARD.decode("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").unwrap()),
+                    &Encryption::new_noop(),
+                ).unwrap(),
+                old_signing_keys: None,
+                event_types_ids: None,
+                channels: None,
+                filter: Some("num['nonexistent.field'] >= 18.0".to_string()),
+                rate_limit: None,
+                first_failure_at: None,
+                headers: None,
+                disabled: false,
+                deleted: false,
+            },
+            // Test type mismatch
+            CreateMessageEndpoint {
+                id: EndpointId::from("type_mismatch".to_string()),
+                url: "https://example.com/type".to_string(),
+                key: EndpointSecretInternal::from_endpoint_secret(
+                    EndpointSecret::Symmetric(STANDARD.decode("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").unwrap()),
+                    &Encryption::new_noop(),
+                ).unwrap(),
+                old_signing_keys: None,
+                event_types_ids: None,
+                channels: None,
+                filter: Some("str['age'] >= 18.0".to_string()), // age is number, not string
+                rate_limit: None,
+                first_failure_at: None,
+                headers: None,
+                disabled: false,
+                deleted: false,
+            },
+        ];
+
+        let create_message_app = CreateMessageApp {
+            id: ApplicationId::from("test_app".to_string()),
+            uid: None,
+            org_id: OrganizationId::from("test_org".to_string()),
+            rate_limit: None,
+            endpoints,
+            deleted: false,
+        };
+
+        let simple_payload = json!({"age": 25, "name": "John"});
+        let filtered_endpoints = create_message_app.filtered_endpoints(
+            MessageAttemptTriggerType::Scheduled,
+            &EventTypeName::from("user.created".to_string()),
+            None,
+            Some(&simple_payload),
+        );
+
+        // All endpoints with invalid filters should be filtered out
+        assert_eq!(filtered_endpoints.len(), 0);
+    }
+
+    #[test]
+    fn test_cel_filter_array_access() {
+        use crate::core::types::{ApplicationId, EventTypeName, MessageAttemptTriggerType, OrganizationId};
+        use serde_json::json;
+
+        // Test with array payload
+        let array_payload = json!({
+            "users": [
+                {"name": "John", "age": 25},
+                {"name": "Jane", "age": 16},
+                {"name": "Bob", "age": 30}
+            ],
+            "count": 3
+        });
+
+        let endpoints = vec![
+            // Test array element access
+            CreateMessageEndpoint {
+                id: EndpointId::from("array_filter".to_string()),
+                url: "https://example.com/array".to_string(),
+                key: EndpointSecretInternal::from_endpoint_secret(
+                    EndpointSecret::Symmetric(STANDARD.decode("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").unwrap()),
+                    &Encryption::new_noop(),
+                ).unwrap(),
+                old_signing_keys: None,
+                event_types_ids: None,
+                channels: None,
+                filter: Some("num['users.0.age'] >= 18.0".to_string()), // First user's age
+                rate_limit: None,
+                first_failure_at: None,
+                headers: None,
+                disabled: false,
+                deleted: false,
+            },
+            // Test array length check
+            CreateMessageEndpoint {
+                id: EndpointId::from("array_length".to_string()),
+                url: "https://example.com/length".to_string(),
+                key: EndpointSecretInternal::from_endpoint_secret(
+                    EndpointSecret::Symmetric(STANDARD.decode("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").unwrap()),
+                    &Encryption::new_noop(),
+                ).unwrap(),
+                old_signing_keys: None,
+                event_types_ids: None,
+                channels: None,
+                filter: Some("num['count'] >= 2.0".to_string()),
+                rate_limit: None,
+                first_failure_at: None,
+                headers: None,
+                disabled: false,
+                deleted: false,
+            },
+        ];
+
+        let create_message_app = CreateMessageApp {
+            id: ApplicationId::from("test_app".to_string()),
+            uid: None,
+            org_id: OrganizationId::from("test_org".to_string()),
+            rate_limit: None,
+            endpoints,
+            deleted: false,
+        };
+
+        let filtered_endpoints = create_message_app.filtered_endpoints(
+            MessageAttemptTriggerType::Scheduled,
+            &EventTypeName::from("user.created".to_string()),
+            None,
+            Some(&array_payload),
+        );
+
+        // Both filters should pass
+        assert_eq!(filtered_endpoints.len(), 2);
+    }
+
+    #[test]
+    fn test_cel_filter_real_integration_web3_scenarios() {
+        use crate::core::types::{ApplicationId, EventTypeName, MessageAttemptTriggerType, OrganizationId};
+        use serde_json::json;
+
+        // Create endpoints for Web3 scenarios
+        let defi_endpoint = CreateMessageEndpoint {
+            id: EndpointId::from("defi_endpoint".to_string()),
+            url: "https://defi.com/webhook".to_string(),
+            key: EndpointSecretInternal::from_endpoint_secret(
+                EndpointSecret::Symmetric(STANDARD.decode("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").unwrap()),
+                &Encryption::new_noop(),
+            ).unwrap(),
+            old_signing_keys: None,
+            event_types_ids: None,
+            channels: None,
+            filter: Some("num.amount >= 1000.0 && str.token == 'USDC'".to_string()),
+            rate_limit: None,
+            first_failure_at: None,
+            headers: None,
+            disabled: false,
+            deleted: false,
+        };
+        
+        let nft_endpoint = CreateMessageEndpoint {
+            id: EndpointId::from("nft_endpoint".to_string()),
+            url: "https://nft.com/webhook".to_string(),
+            key: EndpointSecretInternal::from_endpoint_secret(
+                EndpointSecret::Symmetric(STANDARD.decode("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").unwrap()),
+                &Encryption::new_noop(),
+            ).unwrap(),
+            old_signing_keys: None,
+            event_types_ids: None,
+            channels: None,
+            filter: Some("num.price >= 1.0 && str.collection == 'BoredApe'".to_string()),
+            rate_limit: None,
+            first_failure_at: None,
+            headers: None,
+            disabled: false,
+            deleted: false,
+        };
+
+        let create_message_app = CreateMessageApp {
+            id: ApplicationId::from("test_app".to_string()),
+            uid: None,
+            org_id: OrganizationId::from("test_org".to_string()),
+            rate_limit: None,
+            endpoints: vec![defi_endpoint, nft_endpoint],
+            deleted: false,
+        };
+
+        // Test DeFi transaction that should pass
+        let defi_payload = json!({
+            "amount": 1500.0,
+            "token": "USDC",
+            "chain": "ethereum"
+        });
+        
+        let filtered_endpoints = create_message_app.filtered_endpoints(
+            MessageAttemptTriggerType::Scheduled,
+            &EventTypeName::from("transaction.created".to_string()),
+            None,
+            Some(&defi_payload),
+        );
+
+        // Only DeFi endpoint should pass
+        assert_eq!(filtered_endpoints.len(), 1);
+        assert_eq!(filtered_endpoints[0].id, EndpointId::from("defi_endpoint".to_string()));
+
+        // Test NFT transaction that should pass
+        let nft_payload = json!({
+            "price": 5.5,
+            "collection": "BoredApe",
+            "tokenId": 1234
+        });
+        
+        let filtered_endpoints = create_message_app.filtered_endpoints(
+            MessageAttemptTriggerType::Scheduled,
+            &EventTypeName::from("nft.sold".to_string()),
+            None,
+            Some(&nft_payload),
+        );
+
+        // Only NFT endpoint should pass
+        assert_eq!(filtered_endpoints.len(), 1);
+        assert_eq!(filtered_endpoints[0].id, EndpointId::from("nft_endpoint".to_string()));
+
+        // Test transaction that should fail both filters
+        let low_value_payload = json!({
+            "amount": 500.0,  // Below DeFi threshold
+            "price": 0.5,     // Below NFT threshold
+            "token": "USDC",
+            "collection": "BoredApe"
+        });
+        
+        let filtered_endpoints = create_message_app.filtered_endpoints(
+            MessageAttemptTriggerType::Scheduled,
+            &EventTypeName::from("transaction.created".to_string()),
+            None,
+            Some(&low_value_payload),
+        );
+
+        // No endpoints should pass
+        assert_eq!(filtered_endpoints.len(), 0);
+    }
+
+    #[test]
+    fn test_cel_filter_real_integration_complex_conditions() {
+        use crate::core::types::{ApplicationId, EventTypeName, MessageAttemptTriggerType, OrganizationId};
+        use serde_json::json;
+
+        // Create endpoint with complex multi-condition filter
+        let complex_endpoint = CreateMessageEndpoint {
+            id: EndpointId::from("complex_endpoint".to_string()),
+            url: "https://example.com/complex".to_string(),
+            key: EndpointSecretInternal::from_endpoint_secret(
+                EndpointSecret::Symmetric(STANDARD.decode("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").unwrap()),
+                &Encryption::new_noop(),
+            ).unwrap(),
+            old_signing_keys: None,
+            event_types_ids: None,
+            channels: None,
+            filter: Some("num.balance >= 1000.0 && str.status == 'active' && bools.verified == true".to_string()),
+            rate_limit: None,
+            first_failure_at: None,
+            headers: None,
+            disabled: false,
+            deleted: false,
+        };
+
+        let create_message_app = CreateMessageApp {
+            id: ApplicationId::from("test_app".to_string()),
+            uid: None,
+            org_id: OrganizationId::from("test_org".to_string()),
+            rate_limit: None,
+            endpoints: vec![complex_endpoint],
+            deleted: false,
+        };
+
+        // Test payload that should pass all conditions
+        let valid_payload = json!({
+            "balance": 1500.0,
+            "status": "active",
+            "verified": true
+        });
+        
+        let filtered_endpoints = create_message_app.filtered_endpoints(
+            MessageAttemptTriggerType::Scheduled,
+            &EventTypeName::from("user.created".to_string()),
+            None,
+            Some(&valid_payload),
+        );
+
+        // Should pass the complex filter
+        assert_eq!(filtered_endpoints.len(), 1);
+        assert_eq!(filtered_endpoints[0].id, EndpointId::from("complex_endpoint".to_string()));
+
+        // Test payload that fails one condition (balance too low)
+        let invalid_balance_payload = json!({
+            "balance": 500.0,  // Below threshold
+            "status": "active",
+            "verified": true
+        });
+        
+        let filtered_endpoints = create_message_app.filtered_endpoints(
+            MessageAttemptTriggerType::Scheduled,
+            &EventTypeName::from("user.created".to_string()),
+            None,
+            Some(&invalid_balance_payload),
+        );
+
+        // Should fail the complex filter
+        assert_eq!(filtered_endpoints.len(), 0);
+
+        // Test payload that fails another condition (status inactive)
+        let invalid_status_payload = json!({
+            "balance": 1500.0,
+            "status": "inactive",  // Wrong status
+            "verified": true
+        });
+        
+        let filtered_endpoints = create_message_app.filtered_endpoints(
+            MessageAttemptTriggerType::Scheduled,
+            &EventTypeName::from("user.created".to_string()),
+            None,
+            Some(&invalid_status_payload),
+        );
+
+        // Should fail the complex filter
+        assert_eq!(filtered_endpoints.len(), 0);
+    }
+
+    #[test]
+    fn test_cel_filter_real_integration_performance_large_payload() {
+        use crate::core::types::{ApplicationId, EventTypeName, MessageAttemptTriggerType, OrganizationId};
+        use serde_json::json;
+
+        // Create endpoint with deep nested filter
+        let deep_nested_endpoint = CreateMessageEndpoint {
+            id: EndpointId::from("deep_nested_endpoint".to_string()),
+            url: "https://example.com/deep".to_string(),
+            key: EndpointSecretInternal::from_endpoint_secret(
+                EndpointSecret::Symmetric(STANDARD.decode("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").unwrap()),
+                &Encryption::new_noop(),
+            ).unwrap(),
+            old_signing_keys: None,
+            event_types_ids: None,
+            channels: None,
+            filter: Some("num['level1.level2.level3.level4.level5.value'] == 42.0".to_string()),
+            rate_limit: None,
+            first_failure_at: None,
+            headers: None,
+            disabled: false,
+            deleted: false,
+        };
+
+        let create_message_app = CreateMessageApp {
+            id: ApplicationId::from("test_app".to_string()),
+            uid: None,
+            org_id: OrganizationId::from("test_org".to_string()),
+            rate_limit: None,
+            endpoints: vec![deep_nested_endpoint],
+            deleted: false,
+        };
+
+        // Test with large nested payload
+        let large_payload = json!({
+            "level1": {
+                "level2": {
+                    "level3": {
+                        "level4": {
+                            "level5": {
+                                "value": 42.0,
+                                "name": "deep_value"
+                            }
+                        }
+                    }
+                }
+            },
+            "metadata": {
+                "source": "test",
+                "timestamp": "2024-01-01T00:00:00Z"
+            }
+        });
+        
+        let filtered_endpoints = create_message_app.filtered_endpoints(
+            MessageAttemptTriggerType::Scheduled,
+            &EventTypeName::from("deep.test".to_string()),
+            None,
+            Some(&large_payload),
+        );
+
+        // Should pass the deep nested filter
+        assert_eq!(filtered_endpoints.len(), 1);
+        assert_eq!(filtered_endpoints[0].id, EndpointId::from("deep_nested_endpoint".to_string()));
+
+        // Test with wrong value
+        let wrong_value_payload = json!({
+            "level1": {
+                "level2": {
+                    "level3": {
+                        "level4": {
+                            "level5": {
+                                "value": 100.0,  // Wrong value
+                                "name": "deep_value"
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        
+        let filtered_endpoints = create_message_app.filtered_endpoints(
+            MessageAttemptTriggerType::Scheduled,
+            &EventTypeName::from("deep.test".to_string()),
+            None,
+            Some(&wrong_value_payload),
+        );
+
+        // Should fail the deep nested filter
+        assert_eq!(filtered_endpoints.len(), 0);
+    }
+
+    #[test]
+    fn test_validate_cel_expression() {
+        use super::validate_cel_expression;
+        // Test valid expressions
+        assert!(validate_cel_expression("num.age >= 18.0").is_ok());
+        assert!(validate_cel_expression("str.status == 'active'").is_ok());
+        assert!(validate_cel_expression("bools.verified == true").is_ok());
+        assert!(validate_cel_expression("num.balance >= 1000.0 && str.status == 'active'").is_ok());
+        assert!(validate_cel_expression("").is_ok());
+        assert!(validate_cel_expression("   ").is_ok());
+
+        // Test invalid expressions
+        assert!(validate_cel_expression("invalid syntax here").is_err());
+        assert!(validate_cel_expression("num.age >= ").is_err());
+        assert!(validate_cel_expression("unknown.field == 'test'").is_err());
+        assert!(validate_cel_expression("num.age >= 'invalid'").is_err());
+        assert!(validate_cel_expression("num.age >= 18.0 &&").is_err());
+    }
+
+    #[test]
+    fn test_validate_cel_expression_error_messages() {
+        use super::validate_cel_expression;
+        // Test that we get meaningful error messages
+        let result = validate_cel_expression("invalid syntax here");
+        assert!(result.is_err());
+        let error = result.unwrap_err();
+        assert!(error.contains("CEL compilation error"));
+
+        let result = validate_cel_expression("num.age >= ");
+        assert!(result.is_err());
+        let error = result.unwrap_err();
+        assert!(error.contains("CEL compilation error"));
     }
 }
